@@ -43,8 +43,10 @@ def compute_cost(model: str, input_tokens: int, output_tokens: int) -> float | N
     pricing = _PRICING.get(model)
 
     if pricing is None:
-        # Fallback: prefix match for snapshot-versioned model names.
-        for key, val in _PRICING.items():
+        # Fallback: longest-prefix match for snapshot-versioned model names.
+        for key, val in sorted(
+            _PRICING.items(), key=lambda item: len(item[0]), reverse=True
+        ):
             if model.startswith(key):
                 pricing = val
                 break

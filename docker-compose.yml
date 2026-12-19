@@ -9,6 +9,7 @@ services:
     volumes:
       - ./docker/otel-lgtm/otelcol-config.yaml:/otel-lgtm/otelcol-config.yaml
       - ./dashboards/provisioning/datasources:/otel-lgtm/grafana/conf/provisioning/datasources
+      - ./dashboards/provisioning/dashboards:/otel-lgtm/grafana/conf/provisioning/dashboards
 
   demo-app:
     build:

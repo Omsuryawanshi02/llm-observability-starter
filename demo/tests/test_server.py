@@ -386,3 +386,294 @@ def test_slow_rag_chaos(client):
 
     assert response.status_code == 200
     assert elapsed >= 2.0
+
+
+def test_mcp_lookup_policy_avoids_short_substring_false_positives(client):
+    response = client.post("/mcp/tools/lookup_policy", json={"topic": "e"})
+    assert response.status_code == 200
+    assert response.json()["found"] is False
+
+
+def test_mcp_lookup_policy_matches_billing_question(client):
+    response = client.post(
+        "/mcp/tools/lookup_policy",
+        json={"topic": "Why was I charged twice this month?"},
+    )
+    assert response.status_code == 200
+    assert response.json()["found"] is True
+    assert response.json()["title"] == "Billing Support SLA"
+
+
+def test_docs_endpoint_available(client):
+    response = client.get("/docs")
+    assert response.status_code == 200
+
+
+def test_invalid_chaos_profile_returns_400(client):
+    response = client.post("/admin/chaos", json={"profile": "does_not_exist"})
+    assert response.status_code == 400
+    assert "available_profiles" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("endpoint", ["/rag", "/agent"])
+def test_rate_limit_chaos_on_rag_and_agent(client, endpoint):
+    client.post("/admin/chaos", json={"profile": "rate_limit"})
+    response = client.post(endpoint, json=sample_payload())
+    assert response.status_code == 429
+
+
+@pytest.mark.parametrize("endpoint", ["/rag", "/agent"])
+def test_silent_bad_chaos_on_rag_and_agent(client, endpoint, monkeypatch):
+    from demo import server
+
+    async def fake_execute_mcp_tool(*args, **kwargs):
+        return {"found": True}
+
+    monkeypatch.setattr(server, "execute_mcp_tool", fake_execute_mcp_tool)
+    client.post("/admin/chaos", json={"profile": "silent_bad"})
+    response = client.post(endpoint, json=sample_payload())
+    assert response.status_code == 200
+    assert response.json()["answer"] == ""
+
+
+@pytest.mark.parametrize(
+    ("question", "expected_tool"),
+    [
+        ("What is the Pro pricing plan?", "lookup_pricing"),
+        ("Please escalate my ticket", "create_ticket"),
+        ("Tell me about your refund policy", "lookup_policy"),
+    ],
+)
+def test_agent_tool_routing(client, monkeypatch, question, expected_tool):
+    from demo import server
+
+    async def fake_execute_mcp_tool(tool_name, payload, **kwargs):
+        return {"ok": True, "tool": tool_name}
+
+    monkeypatch.setattr(server, "execute_mcp_tool", fake_execute_mcp_tool)
+    response = client.post("/agent", json=sample_payload(question=question))
+    assert response.status_code == 200
+    assert response.json()["tool_name"] == expected_tool
+
+
+def test_agent_prefers_customer_email_over_email(client, monkeypatch):
+    from demo import server
+
+    captured = {}
+
+    async def fake_execute_mcp_tool(tool_name, payload, **kwargs):
+        captured.update(payload)
+        return {"created": True}
+
+    monkeypatch.setattr(server, "execute_mcp_tool", fake_execute_mcp_tool)
+    response = client.post(
+        "/agent",
+        json=sample_payload(
+            question="create a ticket",
+            email="fallback@example.com",
+            customer_email="primary@example.com",
+        ),
+    )
+    assert response.status_code == 200
+    assert captured["customer_email"] == "primary@example.com"
+
+
+@pytest.mark.parametrize(
+    ("tier", "expected_found", "expected_price"),
+    [
+        ("basic", True, 19),
+        ("PRO", True, 49),
+        ("enterprise", True, None),
+        ("unknown-tier", False, None),
+    ],
+)
+def test_mcp_lookup_pricing_tiers(client, tier, expected_found, expected_price):
+    response = client.post("/mcp/tools/lookup_pricing", json={"tier": tier})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["found"] is expected_found
+    if expected_found:
+        assert data["monthly_price"] == expected_price
+
+
+@pytest.mark.parametrize(
+    ("topic", "expected_title"),
+    [
+        ("refund", "Refund Policy"),
+        ("billing", "Billing Support SLA"),
+        ("escalation", "Ticket Escalation"),
+    ],
+)
+def test_mcp_lookup_policy_all_topics(client, topic, expected_title):
+    response = client.post("/mcp/tools/lookup_policy", json={"topic": topic})
+    assert response.status_code == 200
+    assert response.json()["found"] is True
+    assert response.json()["title"] == expected_title
+
+
+def test_fake_embedding_and_cosine_similarity():
+    from demo.server import cosine_similarity, fake_embedding
+
+    v1 = fake_embedding("refund policy order")
+    v2 = fake_embedding("refund policy order")
+    assert v1 == v2
+    assert cosine_similarity(v1, v2) == pytest.approx(1.0)
+    assert fake_embedding("") == [0.0] * 128
+
+
+def test_construct_prompt_versions():
+    from demo.server import construct_prompt
+
+    docs = [{"title": "Refund Policy", "content": "30 days"}]
+    p1 = construct_prompt("Refund?", docs, "v1")
+    p2 = construct_prompt("Refund?", docs, "v2")
+    assert "Answer briefly" in p1
+    assert "lengthy explanation" in p2
+    assert "Refund Policy: 30 days" in p1 and "Refund Policy: 30 days" in p2
+
+
+async def test_retrieve_returns_at_most_two_relevant_docs():
+    from demo.server import retrieve
+
+    docs = await retrieve("Can I get a refund for my billing payment?")
+    assert 1 <= len(docs) <= 2
+
+
+async def test_infer_openai_missing_key_returns_503(monkeypatch):
+    from fastapi import HTTPException
+    from demo import server
+
+    monkeypatch.setattr(server, "LLM_MODE", "openai")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await server.infer("hello")
+    assert exc_info.value.status_code == 503
+
+
+async def test_infer_openai_returns_configured_model(monkeypatch):
+    from demo import server
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"total_tokens": 42},
+            }
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return _Resp()
+
+    monkeypatch.setattr(server, "LLM_MODE", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kwargs: _Client())
+
+    result = await server.infer("hello")
+    assert result["model"] == "gpt-4o-mini"
+    assert result["answer"] == "ok"
+    assert result["tokens"] == 42
+
+
+async def test_infer_openai_request_error_returns_502(monkeypatch):
+    import httpx
+    from fastapi import HTTPException
+    from demo import server
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            raise httpx.ConnectError("network down")
+
+    monkeypatch.setattr(server, "LLM_MODE", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kwargs: _Client())
+
+    with pytest.raises(HTTPException) as exc_info:
+        await server.infer("hello")
+    assert exc_info.value.status_code == 502
+
+
+async def test_infer_ollama_returns_configured_model(monkeypatch):
+    from demo import server
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"response": "ollama ok", "eval_count": 15}
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return _Resp()
+
+    monkeypatch.setattr(server, "LLM_MODE", "ollama")
+    monkeypatch.setenv("OLLAMA_MODEL", "llama3.2")
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kwargs: _Client())
+
+    result = await server.infer("hello")
+    assert result["model"] == "llama3.2"
+    assert result["answer"] == "ollama ok"
+    assert result["tokens"] == 15
+
+
+async def test_infer_unsupported_mode_returns_500(monkeypatch):
+    from fastapi import HTTPException
+    from demo import server
+
+    monkeypatch.setattr(server, "LLM_MODE", "invalid-mode")
+    with pytest.raises(HTTPException) as exc_info:
+        await server.infer("hello")
+    assert exc_info.value.status_code == 500
+
+
+async def test_execute_mcp_tool_unknown_returns_400():
+    from fastapi import HTTPException
+    from demo import server
+
+    with pytest.raises(HTTPException) as exc_info:
+        await server.execute_mcp_tool("unknown_tool", {})
+    assert exc_info.value.status_code == 400
+
+
+async def test_execute_mcp_tool_request_error_returns_502(monkeypatch):
+    import httpx
+    from fastapi import HTTPException
+    from demo import server
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kwargs: _Client())
+    with pytest.raises(HTTPException) as exc_info:
+        await server.execute_mcp_tool("lookup_policy", {"topic": "refund"})
+    assert exc_info.value.status_code == 502

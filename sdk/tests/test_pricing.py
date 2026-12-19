@@ -44,3 +44,38 @@ def test_mock_demo_and_ollama_models_have_zero_cost() -> None:
 
 def test_unknown_model_still_returns_none() -> None:
     assert compute_cost("unknown-provider-model", 100, 100) is None
+
+
+def test_longest_prefix_match_prefers_gpt4o_mini_over_gpt4o() -> None:
+    cost = compute_cost("gpt-4o-mini-2025-01-01", 1_000_000, 1_000_000)
+    assert cost == pytest.approx(0.75)
+
+
+@pytest.mark.parametrize(
+    ("model", "input_tokens", "output_tokens", "expected"),
+    [
+        ("gpt-4o-2024-11-20", 1_000_000, 1_000_000, 12.50),
+        ("gpt-4o-2024-08-06", 500_000, 500_000, 6.25),
+        ("gpt-4o-mini", 1_000_000, 1_000_000, 0.75),
+        ("gpt-4-turbo", 1_000_000, 1_000_000, 40.00),
+        ("gpt-4", 1_000_000, 1_000_000, 90.00),
+        ("gpt-3.5-turbo", 1_000_000, 1_000_000, 2.00),
+        ("claude-3-5-sonnet-20241022", 1_000_000, 1_000_000, 18.00),
+        ("claude-3-5-haiku-20241022", 1_000_000, 1_000_000, 4.80),
+        ("claude-3-opus-20240229", 1_000_000, 1_000_000, 90.00),
+        ("claude-3-haiku-20240307", 1_000_000, 1_000_000, 1.50),
+        ("claude-opus-4-8", 1_000_000, 1_000_000, 90.00),
+        ("claude-sonnet-4-6", 1_000_000, 1_000_000, 18.00),
+        ("claude-haiku-4-5-20251001", 1_000_000, 1_000_000, 4.80),
+        ("gemini-1.5-pro", 1_000_000, 1_000_000, 14.00),
+        ("gemini-1.5-flash", 1_000_000, 1_000_000, 0.375),
+        ("gemini-1.0-pro", 1_000_000, 1_000_000, 2.00),
+        ("Mock-Model", 10_000, 10_000, 0.0),
+        ("DEMO-v2", 10_000, 10_000, 0.0),
+        ("Ollama/llama3.2", 10_000, 10_000, 0.0),
+    ],
+)
+def test_model_pricing_entries(
+    model: str, input_tokens: int, output_tokens: int, expected: float
+) -> None:
+    assert compute_cost(model, input_tokens, output_tokens) == pytest.approx(expected)

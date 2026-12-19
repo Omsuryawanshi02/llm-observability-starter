@@ -13,9 +13,23 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from opentelemetry import trace
-from llm_obs import configure
+from opentelemetry.propagate import extract, inject
+from opentelemetry.trace import Status, StatusCode
+from llm_obs import attributes as attrs, compute_cost
 
 from .mcp_tools import router as mcp_router
+from .telemetry import (
+    COST_USD_TOTAL,
+    REQUEST_COUNT,
+    REQUEST_DURATION_MS,
+    RETRIEVAL_DURATION_MS,
+    SILENT_FAILURES_TOTAL,
+    TOKENS_TOTAL,
+    TTFT_MS,
+    logger,
+    redact_pii,
+    setup_telemetry,
+)
 
 
 # ---------------------------------------------------------
@@ -145,39 +159,45 @@ def cosine_similarity(
 
 async def retrieve(question: str) -> list[dict[str, str]]:
     """Retrieve relevant customer-support documents."""
+    t0 = time.perf_counter()
+    with tracer.start_as_current_span("rag.retrieve") as span:
+        if ACTIVE_CHAOS_PROFILE == "slow_rag":
+            await asyncio.sleep(2.1)
 
-    # TODO(attendee): Add an OpenTelemetry span around retrieval.
-    # TODO(attendee): Record retrieval duration and result count.
+        if ACTIVE_CHAOS_PROFILE == "poor_retrieval":
+            docs = [
+                {
+                    "id": "irrelevant-document",
+                    "title": "Unrelated Information",
+                    "content": "The weather forecast is sunny today.",
+                }
+            ]
+        else:
+            question_vector = fake_embedding(question)
+            scored_documents = []
 
-    if ACTIVE_CHAOS_PROFILE == "slow_rag":
-        await asyncio.sleep(2.1)
+            for document in KNOWLEDGE_BASE:
+                document_text = f"{document['title']} {document['content']}"
+                document_vector = fake_embedding(document_text)
 
-    if ACTIVE_CHAOS_PROFILE == "poor_retrieval":
-        return [
-            {
-                "id": "irrelevant-document",
-                "title": "Unrelated Information",
-                "content": "The weather forecast is sunny today.",
-            }
-        ]
+                score = cosine_similarity(question_vector, document_vector)
+                scored_documents.append((score, document))
 
-    question_vector = fake_embedding(question)
-    scored_documents = []
+            scored_documents.sort(key=lambda item: item[0], reverse=True)
+            docs = [
+                document
+                for score, document in scored_documents[:2]
+                if score > 0
+            ]
 
-    for document in KNOWLEDGE_BASE:
-        document_text = f"{document['title']} {document['content']}"
-        document_vector = fake_embedding(document_text)
-
-        score = cosine_similarity(question_vector, document_vector)
-        scored_documents.append((score, document))
-
-    scored_documents.sort(key=lambda item: item[0], reverse=True)
-
-    return [
-        document
-        for score, document in scored_documents[:2]
-        if score > 0
-    ]
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        span.set_attribute("rag.documents_count", len(docs))
+        span.set_attribute("rag.latency_ms", round(elapsed_ms, 2))
+        RETRIEVAL_DURATION_MS.record(
+            elapsed_ms,
+            {"chaos_profile": ACTIVE_CHAOS_PROFILE or "none"},
+        )
+        return docs
 
 # ---------------------------------------------------------
 # Pipeline stage 2: Construct prompt
@@ -189,32 +209,34 @@ def construct_prompt(
     prompt_version: str = "v1",
 ) -> str:
     """Build the prompt using retrieved knowledge-base content."""
-
-    # TODO(attendee): Add a span around prompt construction.
-    # TODO(attendee): Capture prompt version and prompt length.
-
-    context = "\n".join(
-        f"{document['title']}: {document['content']}"
-        for document in documents
-    )
-
-    if prompt_version == "v2":
-        return (
-            "You are a customer support assistant. "
-            "Answer the customer using the context below. "
-            "Be detailed and repeat relevant information where possible. "
-            "Provide a lengthy explanation.\n\n"
-            f"Context:\n{context}\n\n"
-            f"Customer question: {question}"
+    with tracer.start_as_current_span("llm.construct_prompt") as span:
+        context = "\n".join(
+            f"{document['title']}: {document['content']}"
+            for document in documents
         )
 
-    return (
-        "You are a helpful customer support assistant. "
-        "Answer briefly using only the supplied context. "
-        "If the context does not contain the answer, say so.\n\n"
-        f"Context:\n{context}\n\n"
-        f"Customer question: {question}"
-    )
+        if prompt_version == "v2":
+            prompt = (
+                "You are a customer support assistant. "
+                "Answer the customer using the context below. "
+                "Be detailed and repeat relevant information where possible. "
+                "Provide a lengthy explanation.\n\n"
+                f"Context:\n{context}\n\n"
+                f"Customer question: {question}"
+            )
+        else:
+            prompt = (
+                "You are a helpful customer support assistant. "
+                "Answer briefly using only the supplied context. "
+                "If the context does not contain the answer, say so.\n\n"
+                f"Context:\n{context}\n\n"
+                f"Customer question: {question}"
+            )
+
+        span.set_attribute("prompt.version", prompt_version)
+        span.set_attribute("prompt.length", len(prompt))
+        span.set_attribute("rag.context_docs", len(documents))
+        return prompt
 
 
 # ---------------------------------------------------------
@@ -280,17 +302,29 @@ async def infer(
 
 
     elif LLM_MODE == "ollama":
-        async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.post(
-                os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate"),
-                json={
-                    "model": os.getenv("OLLAMA_MODEL", "llama3.2"),
-                    "prompt": prompt,
-                    "stream": False,
-                },
-            )
-            response.raise_for_status()
-            result = response.json()
+        model_name = os.getenv("OLLAMA_MODEL", "llama3.2")
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                response = await client.post(
+                    os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate"),
+                    json={
+                        "model": model_name,
+                        "prompt": prompt,
+                        "stream": False,
+                    },
+                )
+                response.raise_for_status()
+                result = response.json()
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Ollama upstream returned {exc.response.status_code}",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Ollama request failed: {exc}",
+            ) from exc
 
         answer = result.get("response", "")
         token_count = result.get("eval_count", 0)
@@ -304,17 +338,29 @@ async def infer(
                 detail="OPENAI_API_KEY is required when LLM_MODE=openai",
             )
 
-        async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-                    "messages": [{"role": "user", "content": prompt}],
-                },
-            )
-            response.raise_for_status()
-            result = response.json()
+        model_name = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                response = await client.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                )
+                response.raise_for_status()
+                result = response.json()
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"OpenAI upstream returned {exc.response.status_code}",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"OpenAI request failed: {exc}",
+            ) from exc
 
         answer = result["choices"][0]["message"]["content"]
         token_count = result.get("usage", {}).get("total_tokens", 0)
@@ -335,7 +381,7 @@ async def infer(
             if LLM_MODE == "mock"
             else round(elapsed_ms, 2)
         ),
-        "model": LLM_MODE,
+        "model": "mock" if LLM_MODE == "mock" else model_name,
     }
 
 
@@ -349,10 +395,6 @@ async def execute_mcp_tool(
     incoming_traceparent: str | None = None,
 ) -> dict[str, Any]:
     """Call the local MCP-style HTTP tool router."""
-
-    # TODO(attendee): Propagate traceparent across this HTTP boundary.
-    # TODO(attendee): Add a span for the outbound MCP tool call.
-
     allowed_tools = {
         "lookup_policy",
         "lookup_pricing",
@@ -363,17 +405,33 @@ async def execute_mcp_tool(
         raise HTTPException(status_code=400, detail="Unknown MCP tool")
 
     url = f"{MCP_BASE_URL}/mcp/tools/{tool_name}"
+    parent_ctx = extract({"traceparent": incoming_traceparent}) if incoming_traceparent else None
 
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.post(url, json=payload)
+    with tracer.start_as_current_span("mcp.client.call", context=parent_ctx) as span:
+        span.set_attribute("mcp.tool_name", tool_name)
+        headers: dict[str, str] = {}
+        inject(headers)
 
-    if response.is_error:
-        raise HTTPException(
-            status_code=response.status_code,
-            detail="MCP tool request failed",
-        )
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await client.post(url, json=payload, headers=headers)
+        except httpx.RequestError as exc:
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            raise HTTPException(
+                status_code=502,
+                detail=f"MCP tool request failed: {exc}",
+            ) from exc
 
-    return response.json()
+        if response.is_error:
+            span.set_status(Status(StatusCode.ERROR, f"HTTP {response.status_code}"))
+            raise HTTPException(
+                status_code=response.status_code,
+                detail="MCP tool request failed",
+            )
+
+        span.set_status(Status(StatusCode.OK))
+        return response.json()
 
 
 # ---------------------------------------------------------
@@ -382,9 +440,8 @@ async def execute_mcp_tool(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Minimal tracing setup for the /ask example.
-    configure(
-        service_name="customer-support-demo",
+    setup_telemetry(
+        service_name=os.getenv("LLM_OBS_SERVICE_NAME", "customer-support-demo"),
         otlp_endpoint=OTLP_ENDPOINT,
     )
     yield
@@ -417,40 +474,112 @@ async def health():
 # Ask endpoint
 # ---------------------------------------------------------
 
+def _record_request_telemetry(
+    route: str,
+    status_code: int,
+    prompt_version: str,
+    duration_ms: float,
+    result: dict[str, Any] | None = None,
+) -> None:
+    """Record bounded-cardinality metrics and structured logs for a request."""
+    chaos = ACTIVE_CHAOS_PROFILE or "none"
+    model = (result or {}).get("model", LLM_MODE)
+    REQUEST_COUNT.add(
+        1,
+        {
+            "route": route,
+            "status_code": str(status_code),
+            "prompt_version": prompt_version,
+            "model": model,
+            "chaos_profile": chaos,
+        },
+    )
+    REQUEST_DURATION_MS.record(
+        duration_ms,
+        {"route": route, "prompt_version": prompt_version, "model": model},
+    )
+    if result is None:
+        logger.warning(
+            "Request failed route=%s status=%s chaos=%s",
+            route,
+            status_code,
+            chaos,
+        )
+        return
+
+    TTFT_MS.record(
+        float(result.get("ttft_ms", 0.0)),
+        {"route": route, "prompt_version": prompt_version, "model": model},
+    )
+    tokens = int(result.get("tokens", 0))
+    TOKENS_TOTAL.add(
+        tokens,
+        {"route": route, "prompt_version": prompt_version, "model": model},
+    )
+    cost = compute_cost(model, tokens // 2, tokens - tokens // 2) or 0.0
+    COST_USD_TOTAL.add(
+        cost,
+        {"route": route, "prompt_version": prompt_version, "model": model},
+    )
+    if not result.get("answer"):
+        SILENT_FAILURES_TOTAL.add(
+            1,
+            {"route": route, "prompt_version": prompt_version},
+        )
+        logger.warning(
+            "Silent empty answer route=%s prompt_version=%s chaos=%s",
+            route,
+            prompt_version,
+            chaos,
+        )
+    else:
+        logger.info(
+            "Completed route=%s model=%s prompt_version=%s tokens=%s ttft_ms=%s chaos=%s",
+            route,
+            model,
+            prompt_version,
+            tokens,
+            result.get("ttft_ms"),
+            chaos,
+        )
+
+
 @app.post("/ask")
 async def ask(request: AskRequest):
     """Basic customer-support question endpoint."""
-
-    if ACTIVE_CHAOS_PROFILE == "rate_limit":
-        raise HTTPException(status_code=429, detail="Simulated rate limit")
-
+    t0 = time.perf_counter()
     effective_prompt_version = (
         "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression"
         else request.prompt_version
     )
 
-    # This is intentionally the only endpoint with a starter span.
+    if ACTIVE_CHAOS_PROFILE == "rate_limit":
+        with tracer.start_as_current_span("customer_support.ask") as span:
+            span.set_attribute(attrs.LLM_OBS_ROUTE, "/ask")
+            span.set_status(Status(StatusCode.ERROR, "Simulated rate limit"))
+            _record_request_telemetry("/ask", 429, effective_prompt_version, (time.perf_counter() - t0) * 1000)
+        raise HTTPException(status_code=429, detail="Simulated rate limit")
+
     with tracer.start_as_current_span("customer_support.ask") as span:
         span.set_attribute("http.route", "/ask")
+        span.set_attribute(attrs.LLM_OBS_ROUTE, "/ask")
         span.set_attribute("prompt.version", effective_prompt_version)
+        span.set_attribute("question.redacted", redact_pii(request.question)[:200])
 
         documents = await retrieve(request.question)
-
-        prompt = construct_prompt(
-            request.question,
-            documents,
-            effective_prompt_version,
-        )
-
+        prompt = construct_prompt(request.question, documents, effective_prompt_version)
         result = await infer(prompt, effective_prompt_version)
 
         if ACTIVE_CHAOS_PROFILE == "silent_bad":
             result["answer"] = ""
 
         if ACTIVE_CHAOS_PROFILE == "v2_regression":
-            result["answer"] = (
-                "Your request has been processed. Please contact support."
-            )
+            result["answer"] = "Your request has been processed. Please contact support."
+
+        span.set_attribute(attrs.GEN_AI_REQUEST_MODEL, result["model"])
+        span.set_attribute(attrs.GEN_AI_USAGE_OUTPUT_TOKENS, result["tokens"])
+        span.set_attribute(attrs.LLM_OBS_LATENCY_MS, int((time.perf_counter() - t0) * 1000))
+        _record_request_telemetry("/ask", 200, effective_prompt_version, (time.perf_counter() - t0) * 1000, result)
 
         return {
             **result,
@@ -465,38 +594,47 @@ async def ask(request: AskRequest):
 
 @app.post("/rag")
 async def rag(request: AskRequest):
-    if ACTIVE_CHAOS_PROFILE == "rate_limit":
-        raise HTTPException(status_code=429, detail="Simulated rate limit")
-
+    t0 = time.perf_counter()
     effective_prompt_version = (
         "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression"
         else request.prompt_version
     )
 
-    # TODO(attendee): Instrument retrieval and prompt construction.
-    documents = await retrieve(request.question)
+    if ACTIVE_CHAOS_PROFILE == "rate_limit":
+        with tracer.start_as_current_span("customer_support.rag") as span:
+            span.set_attribute(attrs.LLM_OBS_ROUTE, "/rag")
+            span.set_status(Status(StatusCode.ERROR, "Simulated rate limit"))
+            _record_request_telemetry("/rag", 429, effective_prompt_version, (time.perf_counter() - t0) * 1000)
+        raise HTTPException(status_code=429, detail="Simulated rate limit")
 
-    prompt = construct_prompt(
-        request.question,
-        documents,
-        effective_prompt_version,
-    )
+    with tracer.start_as_current_span("customer_support.rag") as span:
+        span.set_attribute("http.route", "/rag")
+        span.set_attribute(attrs.LLM_OBS_ROUTE, "/rag")
+        span.set_attribute("prompt.version", effective_prompt_version)
+        span.set_attribute("question.redacted", redact_pii(request.question)[:200])
 
-    result = await infer(prompt, effective_prompt_version)
+        documents = await retrieve(request.question)
+        prompt = construct_prompt(request.question, documents, effective_prompt_version)
+        result = await infer(prompt, effective_prompt_version)
 
-    if ACTIVE_CHAOS_PROFILE == "v2_regression":
-        result["answer"] = (
-            "Your request has been processed. Please contact support."
-        )
+        if ACTIVE_CHAOS_PROFILE == "v2_regression":
+            result["answer"] = "Your request has been processed. Please contact support."
 
-    if ACTIVE_CHAOS_PROFILE == "silent_bad":
-        result["answer"] = ""
+        if ACTIVE_CHAOS_PROFILE == "silent_bad":
+            result["answer"] = ""
 
-    return {
-        **result,
-        "sources": [document["id"] for document in documents],
-        "prompt_version": effective_prompt_version,
-    }
+        span.set_attribute(attrs.GEN_AI_REQUEST_MODEL, result["model"])
+        span.set_attribute(attrs.GEN_AI_USAGE_OUTPUT_TOKENS, result["tokens"])
+        span.set_attribute("rag.sources_count", len(documents))
+        _record_request_telemetry("/rag", 200, effective_prompt_version, (time.perf_counter() - t0) * 1000, result)
+
+        return {
+            **result,
+            "sources": [document["id"] for document in documents],
+            "prompt_version": effective_prompt_version,
+        }
+
+
 # ---------------------------------------------------------
 # Agent endpoint
 # ---------------------------------------------------------
@@ -506,69 +644,74 @@ async def agent(
     request: AgentRequest,
     traceparent: str | None = Header(default=None),
 ):
-    if ACTIVE_CHAOS_PROFILE == "rate_limit":
-        raise HTTPException(status_code=429, detail="Simulated rate limit")
-
+    t0 = time.perf_counter()
     effective_prompt_version = (
         "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression"
         else request.prompt_version
     )
 
-    # TODO(attendee): Instrument the agent pipeline.
-    documents = await retrieve(request.question)
+    if ACTIVE_CHAOS_PROFILE == "rate_limit":
+        with tracer.start_as_current_span("customer_support.agent") as span:
+            span.set_attribute(attrs.LLM_OBS_ROUTE, "/agent")
+            span.set_status(Status(StatusCode.ERROR, "Simulated rate limit"))
+            _record_request_telemetry("/agent", 429, effective_prompt_version, (time.perf_counter() - t0) * 1000)
+        raise HTTPException(status_code=429, detail="Simulated rate limit")
 
-    prompt = construct_prompt(
-        request.question,
-        documents,
-        effective_prompt_version,
-    )
+    with tracer.start_as_current_span("customer_support.agent") as span:
+        span.set_attribute("http.route", "/agent")
+        span.set_attribute(attrs.LLM_OBS_ROUTE, "/agent")
+        span.set_attribute("prompt.version", effective_prompt_version)
+        span.set_attribute("question.redacted", redact_pii(request.question)[:200])
 
-    result = await infer(prompt, effective_prompt_version)
+        documents = await retrieve(request.question)
+        prompt = construct_prompt(request.question, documents, effective_prompt_version)
+        result = await infer(prompt, effective_prompt_version)
 
-    question_lower = request.question.lower()
+        question_lower = request.question.lower()
 
-    if "price" in question_lower or "pricing" in question_lower:
-        tool_name = "lookup_pricing"
-        tool_payload = {"tier": "pro"}
-    elif "ticket" in question_lower or "escalat" in question_lower:
-        tool_name = "create_ticket"
-        tool_payload = {
-            "customer_email": request.customer_email or request.email,
-            "issue": request.issue,
-            "priority": "normal",
+        if "price" in question_lower or "pricing" in question_lower:
+            tool_name = "lookup_pricing"
+            tool_payload = {"tier": "pro"}
+        elif "ticket" in question_lower or "escalat" in question_lower:
+            tool_name = "create_ticket"
+            tool_payload = {
+                "customer_email": request.customer_email or request.email,
+                "issue": request.issue,
+                "priority": "normal",
+            }
+        else:
+            tool_name = "lookup_policy"
+            tool_payload = {"topic": request.question}
+
+        tool_result = None
+        retry_count = 3 if ACTIVE_CHAOS_PROFILE == "mcp_retry_loop" else 1
+
+        for _ in range(retry_count):
+            tool_result = await execute_mcp_tool(
+                tool_name,
+                tool_payload,
+                incoming_traceparent=traceparent,
+            )
+
+        if ACTIVE_CHAOS_PROFILE == "v2_regression":
+            result["answer"] = "Your request has been processed. Please contact support."
+
+        if ACTIVE_CHAOS_PROFILE == "silent_bad":
+            result["answer"] = ""
+
+        span.set_attribute(attrs.GEN_AI_REQUEST_MODEL, result["model"])
+        span.set_attribute(attrs.GEN_AI_USAGE_OUTPUT_TOKENS, result["tokens"])
+        span.set_attribute("mcp.tool_name", tool_name)
+        span.set_attribute("mcp.calls", retry_count)
+        _record_request_telemetry("/agent", 200, effective_prompt_version, (time.perf_counter() - t0) * 1000, result)
+
+        return {
+            **result,
+            "tool_name": tool_name,
+            "tool_result": tool_result,
+            "mcp_calls": retry_count,
+            "prompt_version": effective_prompt_version,
         }
-    else:
-        tool_name = "lookup_policy"
-        tool_payload = {"topic": request.question}
-
-    tool_result = None
-
-    retry_count = (
-        3 if ACTIVE_CHAOS_PROFILE == "mcp_retry_loop" else 1
-    )
-
-    for _ in range(retry_count):
-        tool_result = await execute_mcp_tool(
-            tool_name,
-            tool_payload,
-            incoming_traceparent=traceparent,
-        )
-
-    if ACTIVE_CHAOS_PROFILE == "v2_regression":
-        result["answer"] = (
-            "Your request has been processed. Please contact support."
-        )
-
-    if ACTIVE_CHAOS_PROFILE == "silent_bad":
-        result["answer"] = ""
-
-    return {
-        **result,
-        "tool_name": tool_name,
-        "tool_result": tool_result,
-        "mcp_calls": retry_count,
-        "prompt_version": effective_prompt_version,
-    }
 
 
 # ---------------------------------------------------------

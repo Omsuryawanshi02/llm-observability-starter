@@ -29,14 +29,15 @@ def configure(
     Call once at application startup before creating any callback handlers.
     Export is async/batched — the instrumented app's request path is never blocked.
     """
-    resource = Resource.create({SERVICE_NAME: service_name})
-    provider = TracerProvider(resource=resource)
+    if not isinstance(trace.get_tracer_provider(), TracerProvider):
+        resource = Resource.create({SERVICE_NAME: service_name})
+        provider = TracerProvider(resource=resource)
 
-    exporter = OTLPSpanExporter(endpoint=otlp_endpoint, insecure=True)
-    provider.add_span_processor(BatchSpanProcessor(exporter))
+        exporter = OTLPSpanExporter(endpoint=otlp_endpoint, insecure=True)
+        provider.add_span_processor(BatchSpanProcessor(exporter))
 
-    trace.set_tracer_provider(provider)
-    atexit.register(_shutdown_provider, provider)
+        trace.set_tracer_provider(provider)
+        atexit.register(_shutdown_provider, provider)
 
     return trace.get_tracer(
         "llm_obs",
