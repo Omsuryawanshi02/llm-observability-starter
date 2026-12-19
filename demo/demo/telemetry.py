@@ -60,6 +60,14 @@ RETRIEVAL_DURATION_MS = meter.create_histogram(
     unit="ms",
     description="RAG retrieval latency in ms",
 )
+RAG_TOP_SCORE = meter.create_histogram(
+    "rag_top_score",
+    description="Top cosine similarity score from RAG retrieval",
+)
+RAG_DOCS_RETRIEVED = meter.create_histogram(
+    "rag_retrieved_docs",
+    description="Number of documents retrieved per request",
+)
 
 logger = logging.getLogger("demo.app")
 

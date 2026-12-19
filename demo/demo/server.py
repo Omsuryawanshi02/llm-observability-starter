@@ -20,6 +20,8 @@ from llm_obs import attributes as attrs, compute_cost
 from .mcp_tools import router as mcp_router
 from .telemetry import (
     COST_USD_TOTAL,
+    RAG_DOCS_RETRIEVED,
+    RAG_TOP_SCORE,
     REQUEST_COUNT,
     REQUEST_DURATION_MS,
     RETRIEVAL_DURATION_MS,
@@ -160,11 +162,13 @@ def cosine_similarity(
 async def retrieve(question: str) -> list[dict[str, str]]:
     """Retrieve relevant customer-support documents."""
     t0 = time.perf_counter()
+    chaos = ACTIVE_CHAOS_PROFILE or "none"
     with tracer.start_as_current_span("rag.retrieve") as span:
         if ACTIVE_CHAOS_PROFILE == "slow_rag":
             await asyncio.sleep(2.1)
 
         if ACTIVE_CHAOS_PROFILE == "poor_retrieval":
+            top_score = 0.0
             docs = [
                 {
                     "id": "irrelevant-document",
@@ -184,6 +188,7 @@ async def retrieve(question: str) -> list[dict[str, str]]:
                 scored_documents.append((score, document))
 
             scored_documents.sort(key=lambda item: item[0], reverse=True)
+            top_score = max(0.0, float(scored_documents[0][0])) if scored_documents else 0.0
             docs = [
                 document
                 for score, document in scored_documents[:2]
@@ -192,11 +197,11 @@ async def retrieve(question: str) -> list[dict[str, str]]:
 
         elapsed_ms = (time.perf_counter() - t0) * 1000
         span.set_attribute("rag.documents_count", len(docs))
+        span.set_attribute("rag.top_score", round(top_score, 4))
         span.set_attribute("rag.latency_ms", round(elapsed_ms, 2))
-        RETRIEVAL_DURATION_MS.record(
-            elapsed_ms,
-            {"chaos_profile": ACTIVE_CHAOS_PROFILE or "none"},
-        )
+        RETRIEVAL_DURATION_MS.record(elapsed_ms, {"chaos_profile": chaos})
+        RAG_TOP_SCORE.record(top_score, {"chaos_profile": chaos})
+        RAG_DOCS_RETRIEVED.record(len(docs), {"chaos_profile": chaos})
         return docs
 
 # ---------------------------------------------------------
@@ -516,7 +521,8 @@ def _record_request_telemetry(
         tokens,
         {"route": route, "prompt_version": prompt_version, "model": model},
     )
-    cost = compute_cost(model, tokens // 2, tokens - tokens // 2) or 0.0
+    cost_model = "gpt-4o-mini" if model == "mock" else model
+    cost = compute_cost(cost_model, tokens // 2, tokens - tokens // 2) or 0.0
     COST_USD_TOTAL.add(
         cost,
         {"route": route, "prompt_version": prompt_version, "model": model},
