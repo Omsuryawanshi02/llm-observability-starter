@@ -5,8 +5,8 @@
   "timezone": "browser",
   "schemaVersion": 39,
   "version": 2,
-  "refresh": "10s",
-  "time": { "from": "now-30m", "to": "now" },
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
   "panels": [
     {
       "id": 1,
@@ -37,7 +37,7 @@
       "fieldConfig": { "defaults": { "unit": "ms", "decimals": 1 } },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(llm_request_duration_ms_milliseconds_bucket[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(llm_request_duration_ms_milliseconds_bucket[1m])))",
           "refId": "A"
         }
       ]
@@ -51,7 +51,7 @@
       "fieldConfig": { "defaults": { "decimals": 3 } },
       "targets": [
         {
-          "expr": "sum(rate(rag_top_score_sum[5m])) / sum(rate(rag_top_score_count[5m]))",
+          "expr": "sum(rate(rag_top_score_sum[1m])) / sum(rate(rag_top_score_count[1m]))",
           "refId": "A"
         }
       ]
@@ -65,7 +65,7 @@
       "fieldConfig": { "defaults": { "decimals": 2 } },
       "targets": [
         {
-          "expr": "sum(rate(rag_retrieved_docs_sum[5m])) / sum(rate(rag_retrieved_docs_count[5m]))",
+          "expr": "sum(rate(rag_retrieved_docs_sum[1m])) / sum(rate(rag_retrieved_docs_count[1m]))",
           "refId": "A"
         }
       ]
@@ -89,7 +89,7 @@
       "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 4 } },
       "targets": [
         {
-          "expr": "sum by (route, prompt_version) (rate(llm_cost_usd_USD_total[5m])) * 3600",
+          "expr": "sum by (route, prompt_version) (rate(llm_cost_usd_USD_total[1m])) * 3600",
           "legendFormat": "{{route}} ({{prompt_version}})",
           "refId": "A"
         }
@@ -104,7 +104,7 @@
       "fieldConfig": { "defaults": { "unit": "currencyINR", "decimals": 2 } },
       "targets": [
         {
-          "expr": "sum by (route, prompt_version) (rate(llm_cost_usd_USD_total[5m])) * 3600 * 84",
+          "expr": "sum by (route, prompt_version) (rate(llm_cost_usd_USD_total[1m])) * 3600 * 84",
           "legendFormat": "{{route}} ({{prompt_version}})",
           "refId": "A"
         }
@@ -119,12 +119,12 @@
       "fieldConfig": { "defaults": { "unit": "ms" } },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(llm_request_duration_ms_milliseconds_bucket[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(llm_request_duration_ms_milliseconds_bucket[1m])))",
           "legendFormat": "p95 {{route}}",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.50, sum by (le, route) (rate(llm_request_duration_ms_milliseconds_bucket[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le, route) (rate(llm_request_duration_ms_milliseconds_bucket[1m])))",
           "legendFormat": "p50 {{route}}",
           "refId": "B"
         }
@@ -138,12 +138,12 @@
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "sum(rate(rag_top_score_sum[5m])) / sum(rate(rag_top_score_count[5m]))",
+          "expr": "sum(rate(rag_top_score_sum[1m])) / sum(rate(rag_top_score_count[1m]))",
           "legendFormat": "Avg Top Score",
           "refId": "A"
         },
         {
-          "expr": "sum(rate(rag_retrieved_docs_sum[5m])) / sum(rate(rag_retrieved_docs_count[5m]))",
+          "expr": "sum(rate(rag_retrieved_docs_sum[1m])) / sum(rate(rag_retrieved_docs_count[1m]))",
           "legendFormat": "Retrieved Docs / Request",
           "refId": "B"
         }
@@ -172,7 +172,7 @@
       "fieldConfig": { "defaults": { "unit": "ms" } },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum by (le, prompt_version) (rate(llm_ttft_ms_milliseconds_bucket[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le, prompt_version) (rate(llm_ttft_ms_milliseconds_bucket[1m])))",
           "legendFormat": "p95 {{prompt_version}}",
           "refId": "A"
         }

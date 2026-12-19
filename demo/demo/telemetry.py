@@ -111,7 +111,7 @@ def setup_telemetry(service_name: str, otlp_endpoint: str) -> None:
     if not isinstance(metrics.get_meter_provider(), MeterProvider):
         metric_reader = PeriodicExportingMetricReader(
             OTLPMetricExporter(endpoint=otlp_endpoint, insecure=True),
-            export_interval_millis=5000,
+            export_interval_millis=2000,
         )
         meter_provider = MeterProvider(
             resource=resource,
