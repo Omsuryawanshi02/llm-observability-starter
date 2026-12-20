@@ -255,139 +255,143 @@ async def infer(
     """Generate an answer using mock, Ollama, or OpenAI mode."""
 
     start_time = time.perf_counter()
+    with tracer.start_as_current_span("llm.infer") as span:
+        span.set_attribute("prompt.version", prompt_version)
+        span.set_attribute(attrs.GEN_AI_SYSTEM, LLM_MODE)
 
-    
-    if LLM_MODE == "mock":
-        prompt_lower = prompt.lower()
+        if LLM_MODE == "mock":
+            prompt_lower = prompt.lower()
 
-        # Simulate poor retrieval: irrelevant context must not produce
-        # a confident customer-support answer.
-        if "weather forecast" in prompt_lower:
-            answer = (
-                "I could not find relevant information in the customer "
-                "support knowledge base to answer that question."
-            )
-        elif "refund" in prompt_lower and "refund policy" in prompt_lower:
-            answer = (
-                "Refund requests can be submitted within 30 days of "
-                "purchase. Approved refunds are returned within "
-                "5-7 business days."
-            )
-        elif "billing" in prompt_lower or "payment" in prompt_lower:
-            answer = (
-                "Billing queries receive an initial response within "
-                "24 business hours. Duplicate charges are high priority."
-            )
-        elif "pricing" in prompt_lower or "price" in prompt_lower:
-            answer = (
-                "Our Basic plan costs $19/month, Pro costs $49/month, "
-                "and Enterprise pricing is custom."
-            )
-        elif "escalat" in prompt_lower:
-            answer = (
-                "You can request ticket escalation if your issue "
-                "remains unresolved. Critical payment and account "
-                "access issues should be marked urgent."
-            )
+            # Simulate poor retrieval: irrelevant context must not produce
+            # a confident customer-support answer.
+            if "weather forecast" in prompt_lower:
+                answer = (
+                    "I could not find relevant information in the customer "
+                    "support knowledge base to answer that question."
+                )
+            elif "refund" in prompt_lower and "refund policy" in prompt_lower:
+                answer = (
+                    "Refund requests can be submitted within 30 days of "
+                    "purchase. Approved refunds are returned within "
+                    "5-7 business days."
+                )
+            elif "billing" in prompt_lower or "payment" in prompt_lower:
+                answer = (
+                    "Billing queries receive an initial response within "
+                    "24 business hours. Duplicate charges are high priority."
+                )
+            elif "pricing" in prompt_lower or "price" in prompt_lower:
+                answer = (
+                    "Our Basic plan costs $19/month, Pro costs $49/month, "
+                    "and Enterprise pricing is custom."
+                )
+            elif "escalat" in prompt_lower:
+                answer = (
+                    "You can request ticket escalation if your issue "
+                    "remains unresolved. Critical payment and account "
+                    "access issues should be marked urgent."
+                )
+            else:
+                answer = (
+                    "I could not find enough information in the customer "
+                    "support knowledge base to answer that question."
+                )
+
+            # Simulated time-to-first-token for offline observability exercises.
+            simulated_ttft_ms = 120.0 if prompt_version == "v1" else 360.0
+
+            await asyncio.sleep(simulated_ttft_ms / 1000)
+
+            token_count = max(1, len(prompt.split()) // 2 + len(answer.split()))
+
+            if prompt_version == "v2":
+                token_count *= 3
+
+        elif LLM_MODE == "ollama":
+            model_name = os.getenv("OLLAMA_MODEL", "llama3.2")
+            try:
+                async with httpx.AsyncClient(timeout=60) as client:
+                    response = await client.post(
+                        os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate"),
+                        json={
+                            "model": model_name,
+                            "prompt": prompt,
+                            "stream": False,
+                        },
+                    )
+                    response.raise_for_status()
+                    result = response.json()
+            except httpx.HTTPStatusError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Ollama upstream returned {exc.response.status_code}",
+                ) from exc
+            except httpx.RequestError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Ollama request failed: {exc}",
+                ) from exc
+
+            answer = result.get("response", "")
+            token_count = result.get("eval_count", 0)
+
+        elif LLM_MODE == "openai":
+            api_key = os.getenv("OPENAI_API_KEY")
+
+            if not api_key:
+                raise HTTPException(
+                    status_code=503,
+                    detail="OPENAI_API_KEY is required when LLM_MODE=openai",
+                )
+
+            model_name = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+            try:
+                async with httpx.AsyncClient(timeout=60) as client:
+                    response = await client.post(
+                        "https://api.openai.com/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        json={
+                            "model": model_name,
+                            "messages": [{"role": "user", "content": prompt}],
+                        },
+                    )
+                    response.raise_for_status()
+                    result = response.json()
+            except httpx.HTTPStatusError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"OpenAI upstream returned {exc.response.status_code}",
+                ) from exc
+            except httpx.RequestError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"OpenAI request failed: {exc}",
+                ) from exc
+
+            answer = result["choices"][0]["message"]["content"]
+            token_count = result.get("usage", {}).get("total_tokens", 0)
+
         else:
-            answer = (
-                "I could not find enough information in the customer "
-                "support knowledge base to answer that question."
+            raise HTTPException(
+                status_code=500,
+                detail=f"Unsupported LLM_MODE: {LLM_MODE}",
             )
 
-        # Simulated time-to-first-token for offline observability exercises.
-        simulated_ttft_ms = 120.0 if prompt_version == "v1" else 360.0
+        elapsed_ms = (time.perf_counter() - start_time) * 1000
+        model_used = "mock" if LLM_MODE == "mock" else model_name
+        ttft_ms = simulated_ttft_ms if LLM_MODE == "mock" else round(elapsed_ms, 2)
 
-        await asyncio.sleep(simulated_ttft_ms / 1000)
+        span.set_attribute(attrs.GEN_AI_REQUEST_MODEL, model_used)
+        span.set_attribute(attrs.GEN_AI_USAGE_OUTPUT_TOKENS, token_count)
+        span.set_attribute("llm_obs.ttft_ms", ttft_ms)
+        span.set_attribute(attrs.LLM_OBS_LATENCY_MS, int(elapsed_ms))
 
-        token_count = max(1, len(prompt.split()) // 2 + len(answer.split()))
-
-        if prompt_version == "v2":
-            token_count *= 3
-
-
-    elif LLM_MODE == "ollama":
-        model_name = os.getenv("OLLAMA_MODEL", "llama3.2")
-        try:
-            async with httpx.AsyncClient(timeout=60) as client:
-                response = await client.post(
-                    os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate"),
-                    json={
-                        "model": model_name,
-                        "prompt": prompt,
-                        "stream": False,
-                    },
-                )
-                response.raise_for_status()
-                result = response.json()
-        except httpx.HTTPStatusError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Ollama upstream returned {exc.response.status_code}",
-            ) from exc
-        except httpx.RequestError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Ollama request failed: {exc}",
-            ) from exc
-
-        answer = result.get("response", "")
-        token_count = result.get("eval_count", 0)
-
-    elif LLM_MODE == "openai":
-        api_key = os.getenv("OPENAI_API_KEY")
-
-        if not api_key:
-            raise HTTPException(
-                status_code=503,
-                detail="OPENAI_API_KEY is required when LLM_MODE=openai",
-            )
-
-        model_name = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-        try:
-            async with httpx.AsyncClient(timeout=60) as client:
-                response = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json={
-                        "model": model_name,
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
-                )
-                response.raise_for_status()
-                result = response.json()
-        except httpx.HTTPStatusError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"OpenAI upstream returned {exc.response.status_code}",
-            ) from exc
-        except httpx.RequestError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"OpenAI request failed: {exc}",
-            ) from exc
-
-        answer = result["choices"][0]["message"]["content"]
-        token_count = result.get("usage", {}).get("total_tokens", 0)
-
-    else:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Unsupported LLM_MODE: {LLM_MODE}",
-        )
-
-    elapsed_ms = (time.perf_counter() - start_time) * 1000
-
-    return {
-        "answer": answer,
-        "tokens": token_count,
-        "ttft_ms": (
-            simulated_ttft_ms
-            if LLM_MODE == "mock"
-            else round(elapsed_ms, 2)
-        ),
-        "model": "mock" if LLM_MODE == "mock" else model_name,
-    }
+        return {
+            "answer": answer,
+            "tokens": token_count,
+            "ttft_ms": ttft_ms,
+            "model": model_used,
+        }
 
 
 # ---------------------------------------------------------

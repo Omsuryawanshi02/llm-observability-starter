@@ -6,10 +6,12 @@ services:
       - "3000:3000"
       - "4317:4317"
       - "4318:4318"
+      - "9090:9090"
     volumes:
       - ./docker/otel-lgtm/otelcol-config.yaml:/otel-lgtm/otelcol-config.yaml
       - ./dashboards/provisioning/datasources:/otel-lgtm/grafana/conf/provisioning/datasources
       - ./dashboards/provisioning/dashboards:/otel-lgtm/grafana/conf/provisioning/dashboards
+      - ./dashboards/provisioning/alerting:/otel-lgtm/grafana/conf/provisioning/alerting
 
   demo-app:
     build:

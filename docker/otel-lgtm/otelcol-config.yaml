@@ -25,13 +25,34 @@ extensions:
 processors:
   batch:
 
-  # ATTENDEE TODO:
-  # Add a tail_sampling processor here.
-  # Experiment with sampling policies to retain important traces.
-
-  # ATTENDEE TODO:
-  # Add PII redaction processors here.
-  # Protect sensitive information in trace and log attributes.
+  tail_sampling:
+    decision_wait: 5s
+    num_traces: 10000
+    expected_new_traces_per_sec: 100
+    policies:
+      - name: errors-policy
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: slow-traces-policy
+        type: latency
+        latency:
+          threshold_ms: 1000
+      - name: v2-prompt-policy
+        type: string_attribute
+        string_attribute:
+          key: prompt.version
+          values: ["v2"]
+      - name: mcp-retry-policy
+        type: numeric_attribute
+        numeric_attribute:
+          key: mcp.calls
+          min_value: 2
+          max_value: 100
+      - name: healthy-probabilistic
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 25
 
 exporters:
   otlp_http/metrics:
@@ -66,12 +87,9 @@ exporters:
 service:
   extensions: [health_check]
   pipelines:
-    # ATTENDEE TODO:
-    # Experiment with tail-based sampling by adding your
-    # tail_sampling processor before batch.
     traces:
       receivers: [otlp]
-      processors: [batch]
+      processors: [tail_sampling, batch]
       exporters: [otlp_http/traces]
 
     metrics:

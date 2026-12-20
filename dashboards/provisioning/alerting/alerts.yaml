@@ -1,0 +1,123 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: llm-observability-alerts
+    folder: LLM Observability
+    interval: 30s
+    rules:
+      - uid: silent-http-200-failures
+        title: Silent HTTP 200 Failures Detected
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: sum(increase(llm_silent_failures_total[5m]))
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: "HTTP 200 responses returned empty answers."
+        labels:
+          severity: critical
+
+      - uid: poor-retrieval-quality
+        title: Poor RAG Retrieval Quality
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: sum(rate(rag_top_score_sum[5m])) / sum(rate(rag_top_score_count[5m]))
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [0.15]
+        noDataState: OK
+        execErrState: Alerting
+        for: 1m
+        annotations:
+          summary: "Average RAG retrieval top score dropped below 0.15."
+        labels:
+          severity: warning
+
+      - uid: mcp-retry-loop
+        title: MCP Tool Retry Loop Spike
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: sum(rate(mcp_tool_calls_total[5m]))
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [1.0]
+        noDataState: OK
+        execErrState: Alerting
+        for: 1m
+        annotations:
+          summary: "Elevated MCP tool call rate indicating potential retry loops."
+        labels:
+          severity: warning
+
+      - uid: v2-prompt-regression
+        title: v2 Prompt TTFT Regression
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: histogram_quantile(0.95, sum by (le) (rate(llm_ttft_ms_milliseconds_bucket{prompt_version="v2"}[5m])))
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [300]
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: "Prompt v2 p95 TTFT exceeded 300ms."
+        labels:
+          severity: warning
